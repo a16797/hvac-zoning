@@ -18,6 +18,8 @@ class App {
     private $log;
     // State persistence
     private $state;
+    // Seconds between vent moves (tests set 0)
+    private $ventMoveDelay = 2;
 
     // Tstats file should have a json definition for all room tstats and their vents
     public function __construct($configFile, Logger $log) {
@@ -33,6 +35,11 @@ class App {
     public function run() {
         $this->initState();
         $this->initEquipment();
+        $this->control();
+    }
+
+    // One control pass: read thermostats, decide vent positions and master override, move vents, save state.
+    private function control() {
         // Target vent positions, initialize all to open
         $ventTarget = [];
         foreach ($this->tstatInstance as $id=>$tstat) {
@@ -59,6 +66,7 @@ class App {
         // Only calls matching mode would be respected
         $zonesOpen = 0; // increment each time we have zone that we don't want to close, except master
         $zonesOpenNames = [];
+        $zonesOpenIds = [];
         foreach ($this->tstatInstance as $id=>$tstat) {
             // Skipping master
             if ($this->masterZoneId == $id) {
@@ -80,9 +88,15 @@ class App {
                 $ventTarget[$id] = 100;
                 $zonesOpen++;
                 $zonesOpenNames[] = $this->zoneConfig->{$id}->name;
+                $zonesOpenIds[] = $id;
             }
         }
         $this->log->addDebug("Number of non-master zones to open: ", $zonesOpenNames);
+        // No-progress watchdog: abort zoning if a zone we're serving doesn't change temperature.
+        if ($this->progressWatchdog($zonesOpenIds, $masterMode, $master)) {
+            $this->saveState();
+            return;
+        }
         // See if we want to override master zone (not supported in "auto" mode, as heat/cool difference might collide)
         // Also need to make sure we've been uninterrupted with state file for long enough.
         do {
@@ -146,6 +160,114 @@ class App {
         $this->saveState();
     }
 
+    /**
+     * No-progress watchdog (added 2026-12-19).
+     *
+     * On 2026-12-19 Homebridge lost its Nest login and kept serving frozen thermostat values. The master
+     * bedroom stayed "67F, calling for heat", so zoning sent all air there and kept the master-zone override
+     * on for 2.5h: the room reached 79F. Now: if a non-master zone we keep open for heat (or cool) shows no
+     * temperature change in that direction while the master is calling (equipment running) for `progress_timeout` seconds (default 1800, 0 disables),
+     * remove the override, move all vents to default, and stay there (lockout) until that zone stops calling.
+     * The lockout and the last trip are kept in the state file, which nagios_check.php reports (Checkmk
+     * "Bedroom AC" -> Pushover).
+     *
+     * Returns true when zoning is aborted for this run (vents were moved to defaults already).
+     */
+    private function progressWatchdog($zonesOpenIds, $masterMode, $master) {
+        $timeout = isset($this->appConfig->progress_timeout) ? (int)$this->appConfig->progress_timeout : 1800;
+        if ($timeout <= 0) {
+            return false;
+        }
+        $now = time();
+        if (empty($this->state->progress)) {
+            $this->state->progress = new stdClass();
+        }
+
+        // Lockout after a trip: stay at defaults until the tripped zone stops calling.
+        if (!empty($this->state->watchdog_lockout)) {
+            $lock = $this->state->watchdog_lockout;
+            if (in_array($lock->zone, $zonesOpenIds)) {
+                $this->log->addWarning("Watchdog lockout since " . date('Y-m-d H:i:s', $lock->since)
+                    . ": {$lock->name} is still calling; keeping vents at default.");
+                $this->executeVentMoves($this->getDefaultVentTarget());
+                return true;
+            }
+            $this->log->addInfo("Watchdog lockout cleared: {$lock->name} stopped calling. Resuming zoning.");
+            $this->state->watchdog_lockout = null;
+            $this->state->progress = new stdClass();
+        }
+
+        $progress = $this->state->progress;
+        // Forget zones we no longer serve
+        foreach (array_keys(get_object_vars($progress)) as $id) {
+            if (!in_array($id, $zonesOpenIds)) {
+                unset($progress->$id);
+            }
+        }
+        // Only time with the equipment running counts (e.g. no override yet in the first hour = no airflow).
+        $equipmentOn = ($master->getCall() == $masterMode);
+        foreach ($zonesOpenIds as $id) {
+            $tstat = $this->tstatInstance[$id];
+            if (!method_exists($tstat, 'getCurrentTemperature')) {
+                continue; // adapter can't report temperature (nest/cli): no watchdog for it
+            }
+            $temp = $tstat->getCurrentTemperature();
+            $p = isset($progress->$id) ? $progress->$id : null;
+            // New baseline: zone just opened, mode changed, equipment idle, or not seen for 5 min (runs skipped)
+            if (empty($p) || $p->mode != $masterMode || !$equipmentOn || ($now - $p->last_seen) > 300) {
+                $progress->$id = (object)['since' => $now, 'temp' => $temp, 'mode' => $masterMode, 'last_seen' => $now];
+                continue;
+            }
+            $p->last_seen = $now;
+            if (($masterMode == iThermostat::MODE_HEAT && $temp > $p->temp)
+                || ($masterMode == iThermostat::MODE_COOL && $temp < $p->temp)) {
+                // Moving the right way: restart the window from here
+                $p->since = $now;
+                $p->temp = $temp;
+                continue;
+            }
+            if ($now - $p->since >= $timeout) {
+                $this->tripWatchdog($id, $p, $temp, $masterMode, $master);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function tripWatchdog($id, $p, $temp, $masterMode, $master) {
+        $name = $this->zoneConfig->{$id}->name;
+        $minutes = round((time() - $p->since) / 60);
+        $reason = "{$name} open for {$masterMode} for {$minutes} min with no temperature change "
+            . "({$p->temp}F -> {$temp}F); stale thermostat data (Homebridge/Nest) or an equipment problem?";
+        $this->log->addError("Watchdog tripped: {$reason} Removing override, vents to default until {$name} stops calling.");
+        if ($this->state->override_present) {
+            try {
+                if ($this->state->master_checksum == $master->getChecksum()) {
+                    $this->log->addInfo("Watchdog: setting master temperature back to remove override.");
+                    $master->removeOverride();
+                } else {
+                    $this->log->addInfo("Watchdog: master thermostat was changed externally; override flag removed, temperature not changed.");
+                }
+            } catch (\Exception $e) {
+                $this->log->addError("Watchdog: failed to remove master override: " . $e->getMessage());
+            }
+            $this->state->override_present = false;
+            $this->state->override_set_time = '';
+            try {
+                $this->state->master_checksum = $master->getChecksum();
+            } catch (\Exception $e) {
+                $this->state->master_checksum = '';
+            }
+        }
+        $trip = (object)['zone' => $id, 'name' => $name, 'since' => time(), 'reason' => $reason];
+        $this->state->watchdog_lockout = $trip;
+        $this->state->watchdog_last_trip = $trip;
+        $this->state->progress = new stdClass();
+        // Persist before moving vents: if a vent move throws, the override must not be removed twice.
+        $this->saveState();
+        $this->executeVentMoves($this->getDefaultVentTarget());
+    }
+
     private function getDefaultVentTarget() {
         $ventTarget = [];
         foreach ($this->zoneConfig as $id=>$zone) {
@@ -189,6 +311,10 @@ class App {
             'vent_error_timestamp' => new stdClass(),
             // Homebridge accessory uniqueId cache, keyed by serial number (uniqueId is not stable across Homebridge restarts)
             'homebridge_unique_id' => new stdClass(),
+            // No-progress watchdog: per-zone baseline {since, temp, mode, last_seen}, active lockout, last trip
+            'progress' => new stdClass(),
+            'watchdog_lockout' => null,
+            'watchdog_last_trip' => null,
         ];
     }
 
@@ -227,7 +353,10 @@ class App {
     }
 
     // Sorts all target states from most open to most closed, and executes all moves
-    private function executeVentMoves($ventTarget, $delay=2) {
+    private function executeVentMoves($ventTarget, $delay=null) {
+        if ($delay === null) {
+            $delay = $this->ventMoveDelay;
+        }
         // sorting all zones
         $ventTarget = $this->enforceMinAirflow($ventTarget);
         arsort($ventTarget);

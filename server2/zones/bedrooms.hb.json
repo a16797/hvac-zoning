@@ -4,7 +4,8 @@
         "min_airflow": 4,
         "state_expiration": 1200,
         "override_activate_time": 3600,
-        "check_vent_errors": true
+        "check_vent_errors": true,
+        "progress_timeout": 1800
     },
     "zones": {
         "1": {

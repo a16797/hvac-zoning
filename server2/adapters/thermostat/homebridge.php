@@ -69,6 +69,17 @@ class Homebridge implements iThermostat {
     }
 
     /**
+     * Current room temperature in F, as Homebridge reports it (used by the no-progress watchdog).
+     */
+    public function getCurrentTemperature() {
+        $data = $this->con->getData();
+        if (!isset($data['serviceCharacteristicsByType']['CurrentTemperature']['value'])) {
+            throw new \Exception("Current temperature not defined for Homebridge thermostat");
+        }
+        return round($this->CtoF($data['serviceCharacteristicsByType']['CurrentTemperature']['value']), 1);
+    }
+
+    /**
      * Current state checksum, to keep track of external changes. This checksum needs to stay constant while
      * no changes to set temperature are being made. That includes changes that switch mode of the system.
      * It is used for tracking of override application. If checksum is changed, we are assuming that target
