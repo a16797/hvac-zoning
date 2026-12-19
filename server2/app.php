@@ -64,8 +64,16 @@ class App {
             if ($this->masterZoneId == $id) {
                 continue;
             }
+            // A non-master zone whose thermostat can't be read (e.g. offline / gone from Homebridge)
+            // is treated as not calling, so the rest of the system keeps working.
+            try {
+                $call = $tstat->getCall();
+            } catch (\Exception $e) {
+                $this->log->addWarning("Can't read thermostat for zone {$this->zoneConfig->{$id}->name}; treating as off: " . $e->getMessage());
+                $call = iThermostat::MODE_OFF;
+            }
             // if call type does not match master mode, then we're closing this zone
-            if ($tstat->getCall() != $masterMode) {
+            if ($call != $masterMode) {
                 $ventTarget[$id] = 0;
             } else {
                 // Should be already 100, as it was initialized, but just in case...
