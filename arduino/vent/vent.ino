@@ -229,6 +229,8 @@ void calibrate()
   }
   // If we're here, this error is no longer happening
   clearError(1);
+  // The position is known again, so a missed endstop at 0 degrees is solved, too
+  clearError(2);
   // And after reaching endstop switch, need to correct for fully closed position
   motor.step(conf.endstopCorrectionSteps);
   motor.setZero();
@@ -260,7 +262,7 @@ void raiseError(byte errNo)
 // If current error matches this number, we're considering it gone
 void clearError(byte errNo)
 {
-  if (errNo = errorNum) {
+  if (errNo == errorNum) {
     errorPresent = false;
   }
 }
